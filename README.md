@@ -1,6 +1,6 @@
 # Radio-Frequency Identification
 
-IoT phyiscal security solution that is capable of listening for RFID tags and logging events.
+IoT phyiscal security solution that is capable of listening for RFID tags and logging events to a database.
 Requires a Raspberry Pi (+ Peripherals), Breadboard, GPIO Pins, MFRC522 reader & RFID Tags.
 
 
@@ -8,8 +8,8 @@ Requires a Raspberry Pi (+ Peripherals), Breadboard, GPIO Pins, MFRC522 reader &
 
 - sqlite3
 - time
-- logging
-- GPIO
-- mfrc522
-- datetime
 - contextlib
+- pathlib
+- tkinter
+- GPIO
+- MFRC522
