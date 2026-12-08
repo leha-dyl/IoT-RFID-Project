@@ -1,5 +1,5 @@
-"""V5 offline administrator dashboard: password visibility and automatic scanner launch.
-Keep rfid_v2.py in the same directory. Closing V5 stops the scanner it launches.
+"""V6 offline dashboard: persistent emergency lockdown and inactivity logout.
+Keep rfid_scanner_v6.py in the same directory. Closing V6 stops its scanner; logout does not.
 Run as the same Linux user as the reader. Uses only Python standard libraries.
 """
 import csv
@@ -16,20 +16,22 @@ from contextlib import closing
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+from rfid_scanner_v6 import ensure_security_schema, lockdown_active
 
 DB_PATH = Path('/home/pi/rfid.db')
 REFRESH_MS = 2000
+SESSION_TIMEOUT_SECONDS = 300
 
 # V2 does not store an alert flag. Reconstruct it using the same 60-second
 # threshold, counting only scans that had occurred at the time of each event.
 LOG_SQL = '''SELECT l.log_id, l.timestamp, l.card_id, l.name, l.result,
-    CASE WHEN l.result = 'ACCESS DENIED' AND (
+    CASE WHEN l.result = 'ACCESS DENIED' AND l.denial_reason != 'LOCKDOWN' AND (
         SELECT COUNT(*) FROM access_logs p
-        WHERE p.card_id = l.card_id AND p.result = 'ACCESS DENIED'
+        WHERE p.card_id = l.card_id AND p.result = 'ACCESS DENIED' AND p.denial_reason != 'LOCKDOWN'
           AND p.log_id <= l.log_id
           AND p.timestamp >= datetime(l.timestamp, '-60 seconds')
           AND p.timestamp <= l.timestamp
-    ) >= 3 THEN 1 ELSE 0 END AS alert
+    ) >= 3 THEN 1 ELSE 0 END AS alert, l.denial_reason
     FROM access_logs l ORDER BY l.log_id DESC'''
 
 
@@ -43,6 +45,30 @@ def connect(path=DB_PATH):
     except Exception:
         conn.close()
         raise
+
+
+def migrate(path=DB_PATH):
+    with closing(connect(path)) as conn:
+        ensure_security_schema(conn)
+
+
+def get_lockdown(path=DB_PATH):
+    with closing(connect(path)) as conn:
+        return lockdown_active(conn)
+
+
+def set_lockdown(enabled, path=DB_PATH):
+    with closing(connect(path)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if lockdown_active(conn) != bool(enabled):
+            conn.execute('UPDATE security_state SET lockdown=? WHERE id=1', (int(enabled),))
+            conn.execute('INSERT INTO admin_login_logs (event) VALUES (?)',
+                         ('LOCKDOWN ACTIVATED' if enabled else 'LOCKDOWN LIFTED',))
+
+
+def audit_admin(event, path=DB_PATH):
+    with closing(connect(path)) as conn, conn:
+        conn.execute('INSERT INTO admin_login_logs (event) VALUES (?)', (event,))
 
 
 def snapshot(path=DB_PATH):
@@ -69,12 +95,12 @@ def set_permission(user_id, allowed, path=DB_PATH):
 def export_csv(filename, logs):
     with open(filename, 'w', newline='', encoding='utf-8-sig') as f:
         writer = csv.writer(f)
-        writer.writerow(['Log ID', 'Timestamp UTC', 'Card ID', 'User', 'Result', 'Alert (derived)'])
-        for log_id, stamp, card, name, result, alert in logs:
+        writer.writerow(['Log ID', 'Timestamp UTC', 'Card ID', 'User', 'Result', 'Alert (derived)', 'Denial reason'])
+        for log_id, stamp, card, name, result, alert, reason in logs:
             # Avoid interpreting a malicious name as a spreadsheet formula.
             if name.lstrip().startswith(('=', '+', '-', '@')) or name.startswith(('\t', '\r', '\n')):
                 name = "'" + name
-            writer.writerow([log_id, stamp, card, name, result, 'YES' if alert else ''])
+            writer.writerow([log_id, stamp, card, name, result, 'YES' if alert else '', reason])
 
 
 class Dashboard:
@@ -82,6 +108,12 @@ class Dashboard:
         self.root, self.path = root, path
         self.logs, self.users = [], []
         self.job = None
+        self.session_job = None
+        self.active = True
+        self.last_activity = time.monotonic()
+        self.activity_events = ('<KeyPress>', '<ButtonPress>', '<MouseWheel>')
+        for event in self.activity_events:
+            root.bind_all(event, self.activity, add='+')
         root.title('Evidence Room | Administrator Dashboard')
         root.geometry('1050x650')
         root.minsize(740, 490)
@@ -95,11 +127,19 @@ class Dashboard:
         header.pack(fill='x')
         controls = tk.Frame(header, bg='#17283e')
         controls.pack(side='right', anchor='n')
-        ttk.Button(controls, text='Log out', command=self.close).pack(anchor='e')
-        ttk.Button(controls, text='Change password', command=lambda: change_password_dialog(self.root, self.path)).pack(anchor='e', pady=(5,0))
+        ttk.Button(controls, text='Log out', command=self.logout).pack(anchor='e')
+        ttk.Button(controls, text='Change password', command=lambda: change_password_dialog(self.root, self.path, self.session_valid)).pack(anchor='e', pady=(5,0))
         tk.Label(controls, text='Signed in: ' + username, bg='#17283e', fg='white').pack(anchor='e', pady=(5,0))
         tk.Label(header, text='EVIDENCE ROOM', font=('Arial', 20, 'bold'), bg='#17283e', fg='white').pack(anchor='w')
         tk.Label(header, text='ADMINISTRATOR DASHBOARD  /  LOCAL OFFLINE SYSTEM', font=('Arial', 10), bg='#17283e', fg='#b9cedf').pack(anchor='w')
+        security = tk.Frame(root, bg='#eef2f6', padx=14, pady=5)
+        security.pack(fill='x')
+        self.lock_label = tk.Label(security, text='Checking lockdown...', font=('Arial',12,'bold'), bg='#eef2f6')
+        self.lock_label.pack(side='left')
+        self.lock_button = ttk.Button(security, text='Emergency lockdown', command=self.toggle_lockdown)
+        self.lock_button.pack(side='right')
+        self.countdown = tk.Label(security, text='', bg='#eef2f6', fg='#475569')
+        self.countdown.pack(side='right', padx=12)
         self.summary = tk.Frame(root, bg='#eef2f6', padx=10, pady=10)
         self.summary.pack(fill='x')
         self.metrics = []
@@ -116,20 +156,24 @@ class Dashboard:
         users = ttk.Frame(notebook, padding=9)
         notebook.add(audit, text='Access audit log')
         notebook.add(users, text='Registered users')
+        admin = ttk.Frame(notebook, padding=9)
+        notebook.add(admin, text='Admin activity')
+        self.admin_tree = self.make_table(admin, [('stamp','Time (UTC)',180),('event','Administrator event',380)])
+        self.admin_events = []
         toolbar = ttk.Frame(audit)
         toolbar.pack(fill='x', pady=(0,8))
         ttk.Label(toolbar, text='Filter:').pack(side='left')
         self.filter = tk.StringVar(value='All attempts')
-        combo = ttk.Combobox(toolbar, textvariable=self.filter, values=('All attempts','Granted','Denied','Alerts'), state='readonly', width=16)
+        combo = ttk.Combobox(toolbar, textvariable=self.filter, values=('All attempts','Granted','Denied','Alerts','Lockdown'), state='readonly', width=16)
         combo.pack(side='left', padx=5)
         combo.bind('<<ComboboxSelected>>', lambda _: self.show_logs())
         ttk.Button(toolbar, text='Export all CSV', command=self.save_csv).pack(side='right')
         ttk.Button(toolbar, text='Refresh', command=self.refresh).pack(side='right', padx=5)
-        self.log_tree = self.make_table(audit, [('stamp','Time (UTC)',150),('card','Card ID',125),('name','User',120),('result','Result',125),('alert','Alert',100)])
+        self.log_tree = self.make_table(audit, [('stamp','Time (UTC)',150),('card','Card ID',125),('name','User',120),('result','Result',125),('alert','Alert',100),('reason','Denial reason',110)])
         self.log_tree.tag_configure('granted', foreground='#147447')
         self.log_tree.tag_configure('denied', foreground='#b42332')
         self.log_tree.tag_configure('alert', foreground='#a61b29', background='#ffebed')
-        ttk.Label(audit, text='Alerts: third or later denied scan of the same card within 60 seconds (derived from V2 logs).', wraplength=690).pack(anchor='w', pady=(5,0))
+        ttk.Label(audit, text='Alerts: third or later denied scan of the same card within 60 seconds; lockdown denials excluded.', wraplength=690).pack(anchor='w', pady=(5,0))
         bar = ttk.Frame(users)
         bar.pack(fill='x', pady=(0,8))
         ttk.Button(bar, text='Register card', command=self.register_dialog).pack(side='left')
@@ -144,6 +188,7 @@ class Dashboard:
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.refresh()
         self.job = root.after(REFRESH_MS, self.tick)
+        self.session_tick()
 
     def make_table(self, parent, columns):
         frame = ttk.Frame(parent)
@@ -158,8 +203,53 @@ class Dashboard:
         tree.pack(side='left', fill='both', expand=True)
         return tree
 
-    def refresh(self):
+    def activity(self, event=None):
+        if self.active and self.session_valid():
+            self.last_activity = time.monotonic()
+
+    def session_valid(self):
+        if not self.active:
+            return False
+        if time.monotonic() - self.last_activity >= SESSION_TIMEOUT_SECONDS:
+            self.logout('SESSION TIMEOUT')
+            return False
+        return True
+
+    def session_tick(self):
+        self.session_job = None
+        if not self.session_valid():
+            return
+        remaining = max(0, int(SESSION_TIMEOUT_SECONDS - (time.monotonic() - self.last_activity) + 0.999))
+        self.countdown.config(text='Auto logout {:02d}:{:02d}'.format(*divmod(remaining,60)))
+        self.session_job = self.root.after(500, self.session_tick)
+
+    def toggle_lockdown(self):
+        if not self.session_valid(): return
         try:
+            enabled = not get_lockdown(self.path)
+            question = ('Deny all RFID cards until lockdown is lifted?' if enabled else
+                        'Lift lockdown and restore normal card permissions?')
+            if not messagebox.askyesno('Confirm emergency lockdown', question, parent=self.root): return
+            if not self.session_valid(): return
+            set_lockdown(enabled, self.path)
+            self.refresh()
+        except (sqlite3.Error, OSError) as exc:
+            if self.active:
+                messagebox.showerror('Lockdown change failed', str(exc), parent=self.root)
+
+    def refresh(self):
+        if not self.active: return
+        try:
+            locked = get_lockdown(self.path)
+            self.lock_label.config(text='LOCKDOWN ACTIVE' if locked else 'SYSTEM OPERATIONAL', fg='#b42332' if locked else '#147447')
+            self.lock_button.config(text='Lift lockdown' if locked else 'Emergency lockdown', state='normal')
+            with closing(connect(self.path)) as conn:
+                events = conn.execute('SELECT event_id, timestamp, event FROM admin_login_logs ORDER BY event_id DESC').fetchall()
+            if events != self.admin_events:
+                self.admin_events = events
+                self.admin_tree.delete(*self.admin_tree.get_children())
+                for eid, stamp, event in events:
+                    self.admin_tree.insert('', 'end', iid=str(eid), values=(stamp,event))
             logs, users = snapshot(self.path)
             if logs != self.logs:
                 self.logs = logs
@@ -173,6 +263,8 @@ class Dashboard:
                 widget.config(text=str(value))
             self.footer.config(text='Database connected | Auto-refresh: 2 seconds | Timestamps: UTC', fg='#147447')
         except (sqlite3.Error, OSError) as exc:
+            self.lock_label.config(text='SECURITY STATE UNKNOWN', fg='#b42332')
+            self.lock_button.config(state='disabled')
             self.footer.config(text='Database unavailable: {}'.format(exc), fg='#b42332')
 
     def show_logs(self):
@@ -181,12 +273,13 @@ class Dashboard:
         position = tree.yview()[0] if tree.get_children() else 0.0
         tree.delete(*tree.get_children())
         choice = self.filter.get()
-        for log_id, stamp, card, name, result, alert in self.logs:
+        for log_id, stamp, card, name, result, alert, reason in self.logs:
             if choice == 'Granted' and result != 'ACCESS GRANTED': continue
             if choice == 'Denied' and result != 'ACCESS DENIED': continue
             if choice == 'Alerts' and not alert: continue
+            if choice == 'Lockdown' and reason != 'LOCKDOWN': continue
             tag = 'alert' if alert else ('granted' if result == 'ACCESS GRANTED' else 'denied')
-            tree.insert('', 'end', iid=str(log_id), values=(stamp, card, name, result, 'REPEATED' if alert else ''), tags=(tag,))
+            tree.insert('', 'end', iid=str(log_id), values=(stamp, card, name, result, 'REPEATED' if alert else '', reason), tags=(tag,))
         if selected and tree.exists(selected[0]): tree.selection_set(selected[0])
         tree.yview_moveto(position)
 
@@ -199,10 +292,13 @@ class Dashboard:
         if selected and tree.exists(selected[0]): tree.selection_set(selected[0])
 
     def tick(self):
+        self.job = None
+        if not self.session_valid(): return
         self.refresh()
         self.job = self.root.after(REFRESH_MS, self.tick)
 
     def register_dialog(self):
+        if not self.session_valid(): return
         popup = tk.Toplevel(self.root)
         popup.title('Register RFID card')
         popup.transient(self.root)
@@ -216,6 +312,7 @@ class Dashboard:
         card = ttk.Entry(body, width=36)
         card.pack(fill='x', pady=(2,12))
         def save():
+            if not self.session_valid(): return
             try:
                 register(name.get(), card.get(), self.path)
             except sqlite3.IntegrityError:
@@ -230,6 +327,7 @@ class Dashboard:
         name.focus_set()
 
     def change_permission(self, allowed):
+        if not self.session_valid(): return
         selected = self.user_tree.selection()
         if not selected:
             messagebox.showinfo('Select user', 'Select a registered user first.', parent=self.root)
@@ -240,23 +338,48 @@ class Dashboard:
         action = 'Restore' if allowed else 'Revoke'
         if not messagebox.askyesno('Confirm permission change', '{} access for {}?'.format(action, user[1]), parent=self.root): return
         try:
+            if not self.session_valid(): return
             set_permission(uid, allowed, self.path)
             self.refresh()
         except (sqlite3.Error, OSError) as exc:
             messagebox.showerror('Permission change failed', str(exc), parent=self.root)
 
     def save_csv(self):
+        if not self.session_valid(): return
         try:
             logs, _ = snapshot(self.path)
             filename = filedialog.asksaveasfilename(parent=self.root, defaultextension='.csv', filetypes=[('CSV files','*.csv')], initialfile='rfid_access_logs.csv')
-            if filename:
+            if filename and self.session_valid():
                 export_csv(filename, logs)
                 messagebox.showinfo('Export complete', 'Exported {} access records.'.format(len(logs)), parent=self.root)
         except (sqlite3.Error, OSError) as exc:
             messagebox.showerror('Export failed', str(exc), parent=self.root)
 
+    def end_session(self, event):
+        self.active = False
+        for job in (self.job, self.session_job):
+            if job is not None:
+                self.root.after_cancel(job)
+        for binding in self.activity_events:
+            self.root.unbind_all(binding)
+        try:
+            audit_admin(event, self.path)
+        except (sqlite3.Error, OSError) as exc:
+            print('Unable to record administrator event:', exc, flush=True)
+
+    def logout(self, event='LOGOUT'):
+        if not self.active: return
+        self.end_session(event)
+        # Remove the privileged UI and password/registration popups.
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.root.protocol('WM_DELETE_WINDOW', self.root.destroy)
+        login = Login(self.root, self.path)
+        login.message.config(text='Session expired. Sign in again.' if event == 'SESSION TIMEOUT' else 'Signed out successfully.')
+
     def close(self):
-        if self.job is not None: self.root.after_cancel(self.job)
+        if self.active:
+            self.end_session('DASHBOARD CLOSED')
         self.root.destroy()
 
 
@@ -344,7 +467,8 @@ def password_visibility(parent, entries):
     return checkbox
 
 
-def change_password_dialog(root, path):
+def change_password_dialog(root, path, session_valid=lambda: True):
+    if not session_valid(): return
     popup = tk.Toplevel(root)
     popup.title('Change administrator password')
     popup.transient(root)
@@ -359,6 +483,7 @@ def change_password_dialog(root, path):
         entries.append(entry)
     password_visibility(body, entries)
     def save():
+        if not session_valid(): return
         old, new, confirm = [e.get() for e in entries]
         try:
             if new != confirm:
@@ -434,7 +559,7 @@ class Login:
             self.message.config(text=str(exc))
 
 
-# Start the unmodified V2 scanner in a separate interpreter. SIGTERM is
+# Start the V6 scanner in a separate interpreter. SIGTERM is
 # converted into SystemExit so the scanner's existing finally: GPIO.cleanup()
 # runs when the dashboard closes. The scanner has no administrator privileges.
 SCANNER_BOOTSTRAP = """import runpy, signal, sys
@@ -463,7 +588,7 @@ def running_readers():
             if not args or not Path(os.fsdecode(args[0])).name.startswith('python'):
                 continue
             for arg in args[1:]:
-                if Path(os.fsdecode(arg)).name in ('rfid_v2.py', 'rfidtest.py', 'rfid_access_v2.py'):
+                if Path(os.fsdecode(arg)).name in ('rfid_v2.py', 'rfidtest.py', 'rfid_access_v2.py', 'rfid_scanner_v6.py'):
                     found.append(Path(os.fsdecode(arg)).name)
                     break
         except (OSError, ValueError):
@@ -478,7 +603,7 @@ class ScannerProcess:
 
     def start(self):
         if not self.script.is_file():
-            raise FileNotFoundError('Put rfid_v2.py in the same folder as this dashboard.')
+            raise FileNotFoundError('Put rfid_scanner_v6.py in the same folder as this dashboard.')
         self.process = subprocess.Popen(
             [sys.executable, '-u', '-c', SCANNER_BOOTSTRAP, str(self.script)],
             cwd=str(self.script.parent))
@@ -501,13 +626,13 @@ def main():
     root = tk.Tk()
     root.withdraw()
     lock = None
-    scanner = ScannerProcess(Path(__file__).resolve().with_name('rfid_v2.py'))
+    scanner = ScannerProcess(Path(__file__).resolve().with_name('rfid_scanner_v6.py'))
     try:
         lock = open(Path.home() / '.rfid_dashboard_v5.lock', 'a')
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            messagebox.showwarning('Already running', 'Another V5 dashboard is already running.', parent=root)
+            messagebox.showwarning('Already running', 'Another V5/V6 dashboard is already running.', parent=root)
             return
         # Do not accidentally run two programs that drive the same GPIO pins.
         if running_readers():
@@ -517,6 +642,8 @@ def main():
         # Validate the existing database before launching the scanner.
         with closing(connect(DB_PATH)):
             pass
+        migrate(DB_PATH)
+        init_auth(DB_PATH)
         scanner.start()
         Login(root)
         root.deiconify()
